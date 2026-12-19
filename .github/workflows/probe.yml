@@ -1,0 +1,30 @@
+name: Probe
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  matrix:
+    name: leg (${{ matrix.os }})
+    # Per-leg allow-failure, the documented shape (matrix.experimental).
+    continue-on-error: ${{ matrix.allow_failure }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu
+            allow_failure: false
+          - os: windows
+            allow_failure: true
+    runs-on: ${{ matrix.os }}-latest
+    steps:
+      - run: |
+          echo "leg=${{ matrix.os }} allow_failure=${{ matrix.allow_failure }}"
+          # ubuntu passes; windows fails on purpose
+          [ "${{ matrix.os }}" = "ubuntu" ]
+  # A second job that must stay GREEN and keep running regardless.
+  after:
+    needs: matrix
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "after ran; matrix result is above"
