@@ -1,9 +1,14 @@
 name: CI
 
 on:
+  # The advisory PR workflow calls this file with `advisory: true`. Keeping the
+  # platform checks in a separate workflow is important: `continue-on-error`
+  # does not rescue a job cancelled before a runner is acquired, and a cancelled
+  # reusable-workflow call would otherwise fail the caller's PR checks too.
   workflow_call:
     inputs:
       advisory:
+        description: Run only the advisory GitHub-hosted platform checks.
         required: false
         type: boolean
         default: false
@@ -71,8 +76,11 @@ on:
 # Different problems, different answers — and the shape is the only thing the two
 # blocks have in common.
 concurrency:
-  group: ci-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A reusable workflow called by another workflow inherits the caller's ref and
+  # event. Keep advisory calls in their own group: sharing `ci-...` with the
+  # normal PR run would let one workflow's cancellation cancel the other.
+  group: ${{ inputs.advisory && 'ci-advisory-' || 'ci-' }}${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ !inputs.advisory && github.event_name == 'pull_request' }}
 
 jobs:
   lint-test-build:
@@ -111,6 +119,10 @@ jobs:
       # to discover, which is the slowest possible way to read the list.
       fail-fast: false
       matrix:
+        # PRs get the free, blocking Ubuntu leg here. The advisory workflow calls this
+        # file with `advisory: true` to run Windows and GitHub-hosted macOS in a
+        # separate workflow; main and manual CI runs retain all three platforms.
+        # Blacksmith macOS is deliberately main/release-only: it is the paid leg.
         os: ${{ inputs.advisory && fromJSON('["windows-latest","macos-latest"]') || (github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","windows-latest","blacksmith-6vcpu-macos-26"]')) }}
 
     steps:
@@ -479,6 +491,7 @@ jobs:
   # one answer.
   scripts:
     name: Shell scripts
+    # The advisory call runs only the platform matrix above.
     if: ${{ !inputs.advisory }}
     runs-on: ubuntu-latest
     steps:
