@@ -1,0 +1,881 @@
+name: CI
+
+on:
+  workflow_call:
+    inputs:
+      advisory:
+        required: false
+        type: boolean
+        default: false
+  push:
+    # `main` ALONE, and the glob this replaced is a deliberate narrowing, not a
+    # regression. A push to a `feature/*` branch that also has an open PR matches
+    # `on.pull_request` below as well, so `feature/*` in this list meant every
+    # such push started TWO full runs of this workflow. Dropping it leaves
+    # `pull_request` as the only trigger that can fire for a feature branch, so
+    # the duplicate is gone by construction rather than cancelled after the fact.
+    #
+    # The old comment's lesson still holds and is NOT contradicted here: a PINNED
+    # FEATURE branch name silently stops matching once that branch finishes, which
+    # is exactly how this entry came to be a glob. `main` is not that case — it is
+    # the default branch, it cannot go stale, and the ruleset's own
+    # `ref_name.include` names it as `~DEFAULT_BRANCH` rather than as a literal.
+    # `docs/agents/ci-trigger-deduplication.md` carries the measurements, the
+    # four shapes that do NOT work, and the discrimination between the two kinds
+    # of branch filter.
+    branches: [main]
+  pull_request:
+
+# WHAT THIS BLOCK WAS BUILT FOR, AND WHAT IT MEASURED — the duplicate it was
+# blamed with is now closed above, by the trigger filter, not by anything in here.
+#
+# Card (#112) added this block on the theory that the group key would collapse
+# the duplicate `push` + `pull_request` runs. It did not, and the mechanism is
+# still worth knowing because it is why no concurrency key could ever have done
+# it: `github.ref` is `refs/heads/<branch>` for `push` and `refs/pull/278/merge`
+# for `pull_request`, so BOTH halves of the group key differ, the two runs land in
+# two concurrency groups that cannot see each other, and a group can only cancel
+# or queue runs inside itself. One push at `4e1e0255` produced runs 48948043839
+# (`push`) and 48948048442 (`pull_request`), both success. That measurement is
+# `docs/features/macos-cfg-known-gaps.md` §7.2, and it is honest history rather
+# than a live defect: the criterion it failed is now met by `branches: [main]`.
+#
+# TWO THINGS IN HERE ARE LOAD-BEARING. One of them is inverted by its own note,
+# and the inversion is kept visible rather than tidied away:
+#
+#   1. `github.event_name` in the GROUP KEY — the claim as shipped was that
+#      splitting the key stops the `push` run and the `pull_request` run for one
+#      branch cancelling each other, leaving it with NO run at all.
+#      ⚠ INVERTED: the two triggers never competed, because their `github.ref`
+#      values differ anyway, so splitting the key stopped nothing. The key is
+#      still split — it costs nothing and it keeps a `push` leg out of any group a
+#      `pull_request` leg can cancel into — but no design should lean on that.
+#   2. `cancel-in-progress` true ONLY for `pull_request`. A superseded commit's
+#      PR run is then cancelled (the win — it stops burning minutes to produce a
+#      verdict nobody reads), while a `push` run to `main` always completes (the
+#      safety — a cancelled push run leaves no verdict at all).
+#
+# Item 2 is what survives of this block, and it is what the block is FOR: it
+# cancels a superseded commit's PR run on the one branch pattern that produces
+# several commits in a row before anyone merges. `main`'s `push` leg is now the
+# only non-`pull_request` run this workflow starts, it is the post-merge net on
+# the branch the ruleset protects, and it is the redundant cache writer the
+# narrowed trigger gave up. What card (#113) was handed — collapse the duplicate —
+# is closed by `branches: [main]` above, so this block is kept for its
+# `cancel-in-progress` half only. Do NOT delete it on the strength of the duplicate
+# being gone: that half is a live win and has nothing to do with the duplicate.
+#
+# ⚠ DO NOT copy release.yml's `cancel-in-progress: false` justification across
+# here. That one is about a half-populated release draft no later run recognises
+# as finished; this one is about which of two duplicate verdicts survives.
+# Different problems, different answers — and the shape is the only thing the two
+# blocks have in common.
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-test-build:
+    name: Lint, test, and build (${{ matrix.os }})
+    # Every OS this app ships on runs the FULL AGENTS.md bar, not just Linux.
+    # A platform whose compiler has never been run is an untested platform:
+    # `src-tauri` carries deliberate `#[cfg(unix)]`/`#[cfg(target_os = "linux")]`
+    # hygiene that only a Windows/macOS compile proves, and finding it on the
+    # first release tag would mean the tag is the test. `macos-latest` is the
+    # standard (free for a public repo) runner — never an `-xlarge`-class
+    # label (charged even here) and never a pinned `macos-14` (deprecated
+    # upstream, so the label dies under us).
+    #
+    # `#[cfg(target_os = "macos")]` hygiene is the case NO local check proves: the host strips it
+    # and the mingw check sets `unix = false`, so this leg is the only compile the macOS arm ever
+    # gets. It is a required status check for exactly that reason.
+    # `docs/features/macos-cfg-known-gaps.md` carries the measurements.
+    #
+    # ⚠ EVERY LEG IS GITHUB-HOSTED, AND THE MACOS LEG HAS AN OPEN DEFECT. GitHub's
+    # free MacCloud arm64 pool does not always hand out a runner: the job queues and
+    # GitHub gives up after ~15 minutes with `The job was not acquired by Runner of
+    # type hosted even after multiple attempts` — zero steps, `runner_id=0`,
+    # `cancelled`. Measured in `archimedes` (run `49844666543`): a 44-minute wait,
+    # then cancelled, and **three attempts all cancelled** (15m01s / 15m01s /
+    # 14m04s), so retrying does not fix it. Neither does another macOS version
+    # (`macos-latest` is already arm64 and the capacity notice names the arm64 pool
+    # as a whole), nor a larger label (pool availability, not machine size).
+    #
+    # Recorded rather than worked around: no third-party pool, no vendor label. If
+    # it starts blocking merges, the fix worth looking for is a SELF-HOSTED macOS
+    # runner under the owner's control.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # One platform's red must not cancel the other two: a Windows-only
+      # compile error hiding a macOS-only one costs a second full round-trip
+      # to discover, which is the slowest possible way to read the list.
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.advisory && fromJSON('["windows-latest","macos-latest"]') || (github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","windows-latest","blacksmith-6vcpu-macos-26"]')) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # No toolchain version named here on purpose: the repo-root
+      # `rust-toolchain.toml` is the pin, and naming one in this step fights it
+      # (`rustup default` loses to the directory override, so the version
+      # installed would be the version NOT used — and its clippy/rustfmt would be
+      # installed onto a toolchain nothing runs). Run from the repo root, where
+      # rustup reads that file (it resolves by upward search from any member too),
+      # and which also carries the `components` (a command-line `--component` is
+      # ignored when no toolchain is named). `rustup
+      # default` then makes the pin the default too, so a cargo step that
+      # does not set `working-directory` still resolves the pinned compiler.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustc --version
+
+      # The pnpm store is cached (see `cache: pnpm` on setup-node below); the Rust
+      # target dir is not, on either OS, so every run recompiles the dependency
+      # tree from scratch: run 38763849950 counted 563 crates compiled cold on
+      # Windows and 715 on Ubuntu, which is most of what those job times
+      # (windows 13.5 min, ubuntu 7.2, macos 7.6) spend. An empty runner image has
+      # no `~/.cargo/registry` and no root `target/`; this step gives the next
+      # one both.
+      #
+      # Placed AFTER the toolchain step on purpose: the action hashes the ACTIVE
+      # rustc (`rustc -vV` plus `rustup toolchain list`) into the key, so the key
+      # describes the compiler the cargo steps below actually run — and the
+      # pinned toolchain only becomes active once `rustup default` has run. (A
+      # rust-toolchain.toml bump changes the key regardless: that file is itself
+      # one of the hashed key files, so a bump means a cold run on every OS —
+      # stated plainly in AGENTS.md's pin rule, and never a red.)
+      #
+      # ONE input, and the action's defaults are the policy — spelled-out
+      # overrides only lie to the next reader:
+      #   - per-OS key scoping is automatic (the key carries runner OS, arch,
+      #     toolchain version and a lockfile-ish hash), so a Linux cache is never
+      #     handed to a Windows runner,
+      #   - the debug profile is what gets cached, which is what the cargo steps
+      #     below (fmt aside, which compiles nothing) build — `pnpm build` is
+      #     `tsc && vite build` and touches no Rust at all,
+      #   - `cache-all-crates` defaults false: this workspace's OWN crates are not
+      #     restored, only third-party deps. Right call for a PR workflow — our
+      #     code changes every run, so restoring it would pay upload+download
+      #     bytes for artifacts that are stale before the first compile.
+      #
+      # Honest cost: this consumes the repo's shared 10 GB Actions cache quota,
+      # and entries are evicted once they are 7 days unhit. A key miss (a lockfile
+      # change, a toolchain bump, an evicted entry) is exactly today's behavior —
+      # a cold compile, never a red build.
+      - name: Cache the Rust dependencies
+        uses: Swatinem/rust-cache@v2 # latest major; current release v2.9.2
+        with:
+          workspaces: .
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # Tauri's Linux prerequisites (webkit2gtk 4.1 + friends). The apt
+      # invocation and every package name in it are Linux-only: macOS needs
+      # nothing the runner image does not already carry (the Xcode
+      # command-line tools), and Windows needs nothing at all (the WebView2
+      # runtime is part of the image). Gated on `runner.os` rather than the
+      # matrix value because the step is about the MACHINE it lands on.
+      - name: Install Linux build dependencies
+        if: runner.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xdg-utils
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      # `--all-targets` is the documented gate (AGENTS.md); without it the
+      # integration tests under `src-tauri/tests/` are never linted and
+      # lint-only breakage lands on main green.
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # #96 task 09's census guard, in three steps that only work TOGETHER and in
+      # this order: prove-it-can-fail, snapshot, verify. A whole-temp-dir DIRECTORY
+      # DELTA around the `cargo test` step below — a green guard proves nothing on
+      # its own, which is why the first step exists (#96's D7 list is a catalogue of
+      # filters that silently matched nothing and reported success).
+      #
+      # SAME JOB AS `cargo test`, deliberately: a separate job gets a FRESH RUNNER
+      # with an empty temp dir, so the delta would be 0 no matter what the suite did
+      # — a guard that passes vacuously. (The `scripts` job's isolation is fine for
+      # the version check, which asks about the checkout, and fatal for a delta,
+      # which asks about a machine.)
+      #
+      # GATED OFF WINDOWS (`runner.os != 'windows'`), and the gap is recorded rather
+      # than glossed: Rust resolves the Windows temp dir with `GetTempPath2W` over
+      # `TMP`/`TEMP` — NOT `TMPDIR` (`library/std/src/sys/paths/windows.rs`), the
+      # script refuses any `uname` it cannot resolve instead of guessing, and the
+      # MSYS<->Win32 path translation was not verifiable from the Linux box that
+      # wrote this. **Windows is the platform where a wrong drop order leaks
+      # PERMANENTLY** — it refuses to remove a directory holding an open handle while
+      # Linux unlinks happily — so Windows' ONLY leak guard remains the `childproc`
+      # census invariant plus the `--all-targets` compile gate. The follow-up that
+      # closes it is a Windows `resolve_base` arm (`cygpath -u "$TMP"`) plus running
+      # `--self-test` on a Windows runner and watching it report a planted leak.
+      #
+      # macOS runs the bracket: the runner sets a per-user `TMPDIR`
+      # (`/var/folders/…/T/`) and Rust honours `TMPDIR` first, so both sides read the
+      # same variable, and the `/var` -> `/private/var` spelling difference is absorbed
+      # by canonicalisation on both sides. UNVERIFIED on real macOS from the box that
+      # wrote this — `the_census_base_is_the_temp_dir_the_suite_actually_uses` is what
+      # converts that into a CI-observed fact on the first push.
+      - name: Prove the temp-dir census guard can fail
+        if: runner.os != 'windows'
+        shell: bash
+        run: bash scripts/check-temp-dir-census.sh --self-test
+
+      # BEFORE `cargo test`, and that ordering carries a second load: a step's
+      # `$GITHUB_ENV` writes apply to SUBSEQUENT steps only, so
+      # `FULCRUM_TEST_CENSUS_BASE` reaches the Rust premise test precisely because
+      # this step ran first. Move it below `cargo test` and
+      # `test_support::the_census_base_is_the_temp_dir_the_suite_actually_uses`
+      # silently takes its inert "unset means a local run" arm — green, having
+      # verified nothing. That is the same silent-vacuity class as every D7 entry.
+      #
+      # ONE resolution, handed forward through `$GITHUB_ENV` rather than a second
+      # copy of the path: hardcoding the census base here and in the `verify` step is
+      # the duplicated-literal hazard the crash-log step below warns about. No `env:`
+      # block is needed on the `cargo test` steps — `$GITHUB_ENV` exports into every
+      # subsequent step. `verify` deliberately does NOT consume the variable: it
+      # re-resolves the base itself and compares against the state file's first line,
+      # because a `verify` that trusted a variable would inherit the very drift it
+      # exists to catch.
+      #
+      # The state file lives in `$RUNNER_TEMP` (`/home/runner/work/_temp`), which is
+      # OUTSIDE the census base. That is not tidiness: `mktemp`/`mktemp -d` with no
+      # `-p` writes into `$TMPDIR`, which IS the base, so a state file there is the
+      # guard reporting its own bookkeeping as the suite's leak on every run. The
+      # script refuses a state path under the base for exactly that reason, so do not
+      # "simplify" this to a bare `mktemp`.
+      - name: Snapshot the temp dir before cargo test
+        id: census_snapshot
+        if: runner.os != 'windows'
+        shell: bash
+        run: |
+          bash scripts/check-temp-dir-census.sh snapshot --state "$RUNNER_TEMP/fulcrum-temp-census.txt"
+          echo "FULCRUM_TEST_CENSUS_BASE=$(bash scripts/check-temp-dir-census.sh base)" >> "$GITHUB_ENV"
+
+      # The crash-log leak guard (crash-log-hardening Task 7), in two halves: the
+      # `cargo test` step below runs the suite with its data dir REDIRECTED into
+      # the runner temp dir, and the `Check the test suite wrote no crash log`
+      # step after it requires zero `crash-*.log` to have landed there.
+      #
+      # The redirect is the PREMISE of the question, not a detail: a runner's
+      # real data dir was never written to, so asking "is it empty?" there
+      # answers "yes" having checked nothing. This repo records that exact shape
+      # at `src-tauri/src/agent/tools/exec.rs:1780-1791` — the first version of
+      # the stdin test passed with `closed_stdin` DELETED, because CI's fd 0 was
+      # already `/dev/null`. So `test_support::the_ci_data_dir_redirect_took_effect`
+      # (running inside the step below) fails the run when the redirect did NOT
+      # take effect, and the script asserts the conclusion.
+      #
+      # ⚠ LINUX + macOS ONLY — there is deliberately no Windows redirect here,
+      # and no `APPDATA:` line should ever be added to "fix" that. `dirs` 6.0.0
+      # resolves the Windows data dir with
+      # `SHGetKnownFolderPath(FOLDERID_RoamingAppData)`
+      # (`dirs-sys-0.5.0/src/lib.rs:150-178`; `dirs-6.0.0/src/win.rs:10`), which
+      # IGNORES `%APPDATA%` — a Windows redirect would change nothing and the
+      # check would pass for exactly the wrong reason. Windows keeps the
+      # `childproc` census invariant as its ONLY guard: a recorded gap (ADR 0025
+      # amendment), not an oversight.
+      #
+      # Why the variable differs per OS: Linux honours `XDG_DATA_HOME`
+      # (`dirs-6.0.0/src/lin.rs:11`, which makes `data_dir()` EQUAL to it); macOS
+      # reads only `HOME` and resolves `$HOME/Library/Application Support`
+      # (`dirs-6.0.0/src/mac.rs:7,12`), so there the app dir sits THREE levels
+      # below the redirect — which is why the script searches recursively. Both
+      # arms name the SAME path (`$RUNNER_TEMP/fulcrum-test-data`), so the one
+      # check step below needs no OS branch of its own.
+      #
+      # `cargo fmt` / `cargo clippy` above get no redirect: they compile, they do
+      # not run the app. `pnpm test` / `pnpm build` below get no redirect for the
+      # same reason — and because a job-wide `HOME` override would move pnpm's
+      # cache, which is why the redirect sits on STEP env, not job env. ("No
+      # redirect", not "untouched": the test step below does carry its own reporter
+      # args, which are unrelated to this variable.)
+      #
+      # Gates are `runner.os`, lowercase, matching `Install Linux build
+      # dependencies` above (GitHub's string `==` is case-insensitive; the file
+      # already chose lowercase, so a second spelling would be a false
+      # distinction). The three `cargo test` steps are mutually exclusive and
+      # exhaustive — every OS in the matrix still runs the full Rust suite.
+      # `timeout-minutes` IS THE HANG GUARD, replacing the stray-process census
+      # deleted below. MEASURED: `cargo test` took 3.0 min on ubuntu here, so 15 is
+      # a 5x ceiling that cannot fire on a slow runner but does fire on a worker
+      # blocked forever. A leaked process is not the problem — the runner is
+      # ephemeral and this repo has no self-hosted runner — a HANG is.
+      - name: cargo test
+        if: runner.os == 'linux'
+        timeout-minutes: 15
+        env:
+          XDG_DATA_HOME: ${{ runner.temp }}/fulcrum-test-data
+          FULCRUM_TEST_DATA_DIR: ${{ runner.temp }}/fulcrum-test-data
+        run: cargo test
+
+      # The same step, macOS-shaped: `HOME` is the only variable `dirs` consults
+      # there. ⚠ A redirected `HOME` can make rustup auto-install the pinned
+      # toolchain into the fake home (measured locally: 1.5 GB, 12.8 s, with
+      # `RUSTUP_HOME` unset). On GitHub-hosted runners `RUSTUP_HOME` and
+      # `CARGO_HOME` are runner env vars OUTSIDE `HOME`, so this is instant; if
+      # this step ever turns slow, that is the first thing to look at.
+      - name: cargo test (data dir redirected via HOME)
+        if: runner.os == 'macos'
+        timeout-minutes: 15
+        env:
+          HOME: ${{ runner.temp }}/fulcrum-test-data
+          FULCRUM_TEST_DATA_DIR: ${{ runner.temp }}/fulcrum-test-data
+        run: cargo test
+
+      # Windows runs the suite UNGATED-and-unredirected: nothing to point it at
+      # (see the ⚠ above). Its leak guard is the census test in
+      # `src-tauri/tests/childproc_census.rs`, and nothing here. (This step used to
+      # name a `childproc.rs` that is engine code, re-exported by `agent/mod.rs` —
+      # no such file exists under this repo's own tree. The engine's half of that
+      # census went with the vendoring; see the coverage note in
+      # `docs/agents/repo-gotchas.md`.)
+      - name: cargo test (no data-dir redirect exists on Windows)
+        if: runner.os == 'windows'
+        timeout-minutes: 30
+        run: cargo test
+
+      # The guard's second half. Re-exports the same path on THIS step, because
+      # step-level `env` does not leak between steps — a step that just said
+      # `"$FULCRUM_TEST_DATA_DIR"` would expand to the empty string, and the
+      # script rejects an empty argument precisely so a lost `env:` here reddens
+      # the step instead of scanning nothing and passing.
+      #
+      # Gated `!= 'windows'` to match the two redirecting steps above: Windows ran
+      # no redirect, so there is nothing for it to check.
+      #
+      # What this pair does NOT catch, stated plainly so nobody over-trusts it:
+      # the path literal is repeated on each step (step env cannot be shared), so
+      # renaming it on ONE step would leave the check scanning a different
+      # directory from the one the suite wrote to — a non-existent directory exits
+      # 0 ("nothing ran"), which is green. `the_ci_data_dir_redirect_took_effect`
+      # catches the other direction (the variable IS set but `dirs` ignores it,
+      # e.g. `XDG_DATA_HOME` handed to a macOS runner, or a `dirs` upgrade that
+      # changes resolution); it cannot catch the variable being dropped from the
+      # test step, because an unset variable is the local-run arm. Keep the three
+      # literals identical.
+      - name: Check the test suite wrote no crash log
+        if: runner.os != 'windows'
+        env:
+          FULCRUM_TEST_DATA_DIR: ${{ runner.temp }}/fulcrum-test-data
+        run: bash scripts/check-test-data-dir.sh "$FULCRUM_TEST_DATA_DIR"
+
+      # The census bracket's second half (#96 task 09). `if:` is spelled
+      # `steps.census_snapshot.outcome == 'success' && !cancelled()`, and every part
+      # of that is load-bearing:
+      #   * GitHub skips later steps when an earlier one FAILS, and **a FAILING test
+      #     is precisely when a guard drops unrun and leaks** — D10 delegated the
+      #     escaped-panic case to this census because Rust makes no portable promise
+      #     about drops during the harness's own unwind, so no unit test can pin it.
+      #     Plain placement would leave the guard structurally blind to the one case
+      #     it owns. (Do NOT rewrite this to `!= 'failure'`: that also runs when the
+      #     snapshot was SKIPPED, and a skipped snapshot means no state file, so the
+      #     step would die on "state file missing" and re-enable the confusion this
+      #     spelling avoids — the `== 'success'` form is what keeps a never-taken
+      #     bracket from producing a second, misleading red.)
+      #   * `!cancelled()` stops it burning time on a cancelled job.
+      # Stated plainly, because it limits what this step is: `SIGKILL` and Ctrl-C
+      # defeat ANY in-process guard — `Drop` never runs — so the census is the
+      # BACKSTOP and the in-process `ScratchDir` is the guard. Neither alone is
+      # sufficient; the pairing is the design.
+      #
+      # TRIAGE for whoever reads this step red (the same three bullets live next to
+      # the tolerance table in the script — you are reading CI output, not the plan):
+      #   * A prefix NOT in the tolerance table is the real leak this guard exists
+      #     for: give that test's fixture a `test_support::ScratchDir` (guard FIRST
+      #     in a body, LAST in a struct — D19's two opposite spellings; see #96 tasks
+      #     01-08). NEVER add a tolerance to make a red go away.
+      #   * A `harness-subagent-*` red at OVER BUDGET: raise the budget only with a
+      #     re-measured rate recorded in the commit message (the current 1 comes from
+      #     0.125/run over 8 scoped runs, D19b's detached-loop-task race). There is
+      #     no flag for it on purpose — widening is always a diff a reviewer sees.
+      #   * A `sessions-log-test-*` red: 1 dir and EMPTY is the same degenerate case;
+      #     a dir that CONTAINS A FILE (`.db`, `supervisor.log`, anything) is NOT the
+      #     race — it is a real leak, keep it red and fix the test. It was refused a
+      #     tolerance deliberately (0 in 16 sibling-inclusive runs plus both
+      #     whole-suite brackets): tolerances are earned by measurement, not granted
+      #     by mechanism.
+      #
+      # NOT widened to cover `pnpm test` below, and it must not be. The frontend
+      # leaks 1 dir/run of its OWN (Vitest's `join(tmpdir(), nanoid())`, D13: Vitest
+      # hardcodes it, there is no `tmpdir` config knob, and task 10's `cacheDir`
+      # investigation falsified its premise and produced no commit). A Rust gate that
+      # reddens because a frontend run happened in between is a gate people will
+      # mute; guarding that leak is a different bracket around `pnpm test`, with its
+      # own budget, in a different task.
+      - name: Check the test suite left no temp directories
+        if: steps.census_snapshot.outcome == 'success' && !cancelled()
+        shell: bash
+        run: bash scripts/check-temp-dir-census.sh verify --state "$RUNNER_TEMP/fulcrum-temp-census.txt"
+
+      # The junit report exists for the one failure mode this workflow could not
+      # answer: a single test failing ONCE, on a cold first run, with nothing to
+      # reproduce it. The log that named it is the log the next push overwrites in
+      # the PR view, so the datapoint is gone by the time anyone goes looking —
+      # this artifact keeps the per-test names, times and failure messages past the
+      # log. `pnpm test` is `vitest run`, so the reporter args reach vitest
+      # untouched (verified locally, including on a failing run: the report is
+      # written and the step still exits non-zero, so `failure()` below fires).
+      - name: pnpm test
+        run: pnpm test --reporter=default --reporter=junit --outputFile=vitest-results.xml
+
+      # `if: failure()` — on a green run the answer is already in the log, and
+      # three reports per push (one per OS) would cost quota to say nothing.
+      # `if: always()` would additionally upload the CANCELLED case, which is a
+      # timeout of the JOB rather than a test result. The name carries the OS
+      # because artifact names must be unique within a run in upload-artifact v4:
+      # three matrix legs posting one name fail the second leg instead of keeping
+      # both, and which OS flaked is half the answer. Short retention on purpose —
+      # a stale report is worse than no report.
+      - name: Upload the vitest junit report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-results-${{ matrix.os }}
+          path: vitest-results.xml
+          retention-days: 7
+
+      - name: pnpm build
+        run: pnpm build
+
+  # The version lives in three files (package.json, src-tauri/Cargo.toml,
+  # src-tauri/tauri.conf.json) and no build step ties them together, so the
+  # disagreement this job catches would otherwise surface as a shipped bundle
+  # announcing the wrong number. Separate job, not a step in the one above: it
+  # needs jq and nothing else, so it owes no toolchain install and stays fast
+  # enough to be the first red light on the PR that introduced the drift.
+  #
+  # THE PREMISE CHANGED once, and honestly: the rquickjs allocator guard below
+  # does need cargo, so this job now installs the pinned toolchain — scoped to
+  # that one step group rather than moved into the matrix job, because the guard
+  # is still a shell script whose proof-of-failure is a fixture, and the version
+  # steps above keep their original cost. The guard could not go in
+  # `lint-test-build` instead: that job runs on three OSes, and a dependency-graph
+  # fact is the same on all three, so it would pay three cold compiles to learn
+  # one answer.
+  scripts:
+    name: Shell scripts
+    if: ${{ !inputs.advisory }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The required status check's name is still emitted. This assertion exists
+      # for the one failure mode that is WORSE than a red build: GitHub resolves a
+      # required check by NAME, so a rename does not fail anything — it blocks
+      # every PR forever on a name that never appears, and nothing looks broken.
+      # A red build gets fixed; a name that never appears gets noticed by nobody.
+      #
+      # WHAT IT IS: an assertion on the SHAPE of the emitted name — the job-name
+      # template `lint-test-build` carries, which expands to the macOS leg's
+      # required-check name. It is NOT the per-OS static-name guard. GitHub has no
+      # per-matrix-entry job `name`, so truly static names need three explicit
+      # jobs sharing a composite action — a refactor of a 370-line step list. That
+      # refactor was DECLINED, not escalated, and this is the shape it was declined
+      # in favour of: race-free, needs no token, no `permissions:` grant and no
+      # `needs:`.
+      #
+      # Static on purpose. A live `gh run view` / `check-runs` query cannot do this
+      # job: after a green matrix the name is trivially present (vacuous), and
+      # after a rename the matrix fails first, so a `needs:`-gated step never runs
+      # — the one case it exists for is the case it is silent in. It would also
+      # need a `permissions:` grant this workflow deliberately does not have.
+      #
+      # ⚠ THREE MEASURED FAILURES OF THE DRAFT THIS STEP CAME FROM. The draft was
+      # two WHOLE-FILE greps — a bare name prefix, and a bare brace-pair suffix —
+      # and claimed it would "redden the instant the template moves". It would not,
+      # and each failure was reproduced locally before anything was pushed:
+      #   1. `grep -Fq 'X' ci.yml` puts the literal `X` into ci.yml. The name
+      #      prefix and the brace pair each occur in this step's own grep command,
+      #      so a rename leaves both patterns matching their own invocation: the
+      #      draft returned GREEN on a renamed template.
+      #   2. The draft warned that the EXPANDED name string "is NOT in the file",
+      #      true of the template but not of the step that reports it — an error
+      #      message naming the required context string puts that string in the
+      #      file too, so a whole-file grep for it matches the message and stays
+      #      green through the very rename it exists to catch. A guard that fails
+      #      open is worse than no guard. (The messages below deliberately do not
+      #      spell the context string out; measure with `grep -cF` before trusting
+      #      any pattern that names it.)
+      #   3. Anchoring to `^` four spaces and `name:` is NOT enough on its own: a
+      #      comment explaining the anchor contains the anchor text, and
+      #      `grep -F` does not know the difference between a pattern and prose
+      #      about it. The first anchored version reddened on the UNTOUCHED file
+      #      for exactly that reason — the always-red failure this whole step is
+      #      meant to prevent.
+      #
+      # So the rule the two greps below obey is: EVERY literal they search for is
+      # assembled from shell variables, and the assembled pattern is written out
+      # in a comment only in prose that never repeats it. That makes each pattern
+      # self-excluding — this step's own text cannot satisfy it — which is what
+      # gives it teeth. `pfx` and `sfx` are the two halves of the template; the
+      # dollar-brace pair is built as `"${d}{"` because a literal one in a `run:`
+      # block is an ACTIONS EXPRESSION and is substituted before the shell ever
+      # sees it.
+      #
+      # ONE test, TWO diagnostics, and that asymmetry is deliberate. The test is a
+      # single anchored grep on the whole template: two separate whole-file greps
+      # each match their own invocation (⚠ 1), so a second one cannot carry the
+      # load. But one test cannot say WHICH half moved, and "the name no longer
+      # interpolates the matrix OS" is the wrong sentence for a rename — a rename
+      # keeps the interpolation and loses the prose. So a read-only second grep
+      # picks the message after the first fails. Only the first can fail the step.
+      #
+      # ⚠ AND ONE MORE, found by running it: `sfx='('"${d}..."` does NOT assign
+      # `sfx`. Bash concatenates the single-quoted `'('` and the double-quoted
+      # remainder into ONE word, so the whole thing is one assignment whose value
+      # begins with `(` — not an assignment to `sfx` at all — and `set -u` then
+      # kills the step on the first reference with "sfx: unbound variable". The
+      # paren therefore lives inside the double-quoted string. Do not "tidy" it
+      # back into quote-concatenation.
+      #
+      # Proven by a teeth harness that extracts this step's `run:` block from the
+      # parsed YAML and executes it against four mutations — unmodified, renamed,
+      # de-matrixed to a static OS, and the interpolation removed — asserting the
+      # first is GREEN and the other three RED, each with its own message. The
+      # harness is NOT committed: this repo has no Python tooling and `make check`
+      # runs no `scripts/`, so a harness nothing runs is the decoration this
+      # workflow keeps closing. Its cases are recorded in
+      # `docs/features/macos-cfg-known-gaps.md` §7 and are re-run by hand before
+      # any change to the assertion.
+      #
+      # WHAT IT STILL DOES NOT CATCH: a rename of the MATRIX VALUE moves the
+      # required context string too, and this guard only pins the template. Nor
+      # does it catch a mutation that moves the job name off the four-space
+      # `name:` position, where the anchors cannot see it. It is a shape guard over
+      # one line of one file.
+      - name: The required status check's name is still emitted
+        run: |
+          set -euo pipefail
+          f=.github/workflows/ci.yml
+          # The two halves of the job-name template, assembled from variables so
+          # that neither half appears as a literal in this file (see ⚠ above).
+          # `a` is the indent-plus-key anchor; `pfx` is the name's prose; `sfx`
+          # is the opening paren plus the matrix-OS interpolation.
+          a='    name: '
+          d='${'
+          pfx='Lint, test, and build '
+          sfx="(${d}{ matrix.os }})"
+          # ONE test, TWO diagnostics. A single anchored test is what gives this
+          # teeth (see ⚠ above: two separate whole-file greps each matched their
+          # own invocation), but it cannot say WHICH half moved — and "the name
+          # no longer interpolates the matrix OS" is the wrong sentence for a
+          # rename, which keeps the interpolation and loses the prose. So the
+          # test is one grep and the diagnosis is a second, read-only grep that
+          # picks the message. Only the first can fail the step.
+          if ! grep -Fq "${a}${pfx}${sfx}" "$f"; then
+            if grep -Fq "${a}${pfx}" "$f"; then
+              echo "::error::ci.yml's job name no longer interpolates the matrix OS."
+              echo "::error::The ruleset's required context names the macOS leg's OS."
+            else
+              echo "::error::ci.yml no longer has a job named 'Lint, test, and build (...)'."
+              echo "::error::The ruleset resolves the macOS leg by that exact name."
+            fi
+            exit 1
+          fi
+
+      # jq is preinstalled on the ubuntu runners — asserting it here would be
+      # the job testing its own runner image.
+      - name: Test the version check
+        run: bash scripts/check-versions.test.sh
+
+      # install.sh's platform matrix and its no-network assertion. The CI runners
+      # are Linux, and this script's whole surface is the four platforms a Linux
+      # runner is not: the deb path, the AppImage fallback, and the two refusals
+      # (rpm and macOS). Without these steps every branch except the host's own is
+      # unexercised, which is how a shell installer grows a broken `--dry-run` or a
+      # refusal that names a 404 — both of which happened during this script's own
+      # development and both of which are pinned here.
+      #
+      # No network and no sudo: `curl`, `sudo`, `hdiutil` and `ditto` are stubbed
+      # inside the harnesses, on a PATH containing nothing from the host, so a case
+      # cannot reach a real package manager or the wire.
+      - name: Test the installer
+        run: bash scripts/install.test.sh
+
+      - name: Prove the installer exercises every platform
+        run: bash scripts/install.sh --self-test
+
+      # The size ratchet's own fixture harness, HERE for the same reason the census
+      # and crash-log harnesses are: the guard is a shell script, and the cases that
+      # decide whether it means anything are fixture shapes no matrix step can build
+      # — a Rust file whose lines are all `///`, a TSX file whose lines are all
+      # block comments, and above all a file of N production code lines PLUS an
+      # inline `#[cfg(test)] mod tests` of M more. That last fixture is the only
+      # thing in the repo that tells this instrument apart from the census's: a
+      # ratchet that cut at `#[cfg(test)]` passes every other case and can be
+      # satisfied by MOVING code into the test module, which shrinks the number and
+      # changes nothing real. Without this step, that regression is invisible.
+      - name: Test the file-size ratchet check
+        run: bash scripts/check-file-size.test.sh
+
+      # The lib.rs size guard's own harness, HERE for the reason every guard above
+      # is: the guard is a shell script, and the cases that decide whether it means
+      # anything are fixture shapes no matrix step can build. Three of them are the
+      # ones a naive implementation gets wrong in the direction that reads as green
+      # — a gained COMMENT line stays green (the instrument strips comments, so the
+      # guard measures code and not typing), a line gained inside an inline
+      # `#[cfg(test)] mod tests` is RED (the anti-dodge case: a guard that cut at
+      # `#[cfg(test)]` is satisfiable by MOVING code into the test module rather
+      # than writing less of it), and a MISSING lib.rs is RED, not a "0 code lines"
+      # green. Without this step all three regressions are invisible.
+      - name: Test the lib.rs size guard
+        run: bash scripts/check-lib-size.test.sh
+
+      # The guard itself, on the real checkout. It exists because `lib.rs` has ONE
+      # LINE OF HEADROOM under the number that binds it — the baseline rule at
+      # `check-file-size.sh:886-890`, not the 800 hard gate, which fires only for a
+      # file with no ledger entry — and NOTHING LOCAL POLICES IT: `make check` runs
+      # `cargo fmt`, `cargo clippy`, `cargo test`, `pnpm build` and `pnpm test`, and
+      # zero `scripts/*`. The ratchet's own harness does pin the real tree, but it is
+      # 1,726 lines that only CI runs, so an agent editing `lib.rs` had no local
+      # signal that the budget was spent. This step is the cheap one: the budget is
+      # read from `scripts/file-size-baseline.txt` at run time, so a `--update`
+      # moves the guard and the ratchet together and they can never disagree.
+      - name: Guard lib.rs's code-line count against growth
+        run: bash scripts/check-lib-size.sh
+
+      # The crash-log leak guard's own harness. It lives HERE rather than only in
+      # the `lint-test-build` matrix because the guard is a shell script: its
+      # fixtures (`supervisor.log` in the same dir, the nested macOS `fulcrum/`
+      # level) are exactly the cases a matrix step cannot reach, and the macOS
+      # nesting case is the one that decides whether that guard is vacuous.
+      - name: Test the test-data-dir crash-log check
+        run: bash scripts/check-test-data-dir.test.sh
+
+      # #96 task 09's census guard, twice over: its own fixture harness, then its
+      # `--self-test` premise mode. Both run HERE as well as in the matrix because
+      # the guard is a shell script with no cargo and no suite in its teeth-proof —
+      # this job is the cheapest place in the repo to learn that the guard has lost
+      # the ability to fail, and a guard that cannot fail is the decoration this
+      # task exists to prevent. (The matrix copy runs the same `--self-test` before
+      # its snapshot, on the OS whose base it will census.)
+      - name: Test the temp-dir census check
+        run: bash scripts/check-temp-dir-census.test.sh
+
+      - name: Prove the temp-dir census guard can fail
+        run: bash scripts/check-temp-dir-census.sh --self-test
+
+      # Finding 8 shipped two IPC commands nobody called, because nothing in the
+      # build asks whether the half of a `generate_handler!` entry that matters —
+      # that someone invokes it — holds. This guard checks both directions against
+      # the real checkout, and its premise mode runs next because a command-walk
+      # that silently extracted nothing would be exactly the green that let the
+      # dead commands through.
+      - name: Check every IPC command has a consumer
+        run: bash scripts/check-commands.sh
+
+      - name: Prove the command-consumer guard can fail
+        run: bash scripts/check-commands.sh --self-test
+
+      - name: Test the updater-manifest composer
+        run: bash scripts/compose-updater-manifest.test.sh
+
+      # The release signature-completeness gate is a script for the same reason the
+      # three above are: the check it replaces was a sentence in AGENTS.md that
+      # could not fail (it tested the manifest against the signatures that
+      # generated it), and a fixture release — an installer with no `.sig` beside
+      # it — is the only way to prove the replacement does. That fixture cannot
+      # exist in YAML.
+      - name: Test the release signature completeness check
+        run: bash scripts/check-release-signatures.test.sh
+
+      # The release-notes generator is the third script with a silent failure
+      # mode (GitHub's endpoint answers 200 for a tag that has no release), so it
+      # is under scripts/ with tests here rather than inlined into release.yml —
+      # where no fixture could reach it.
+      - name: Test the release-notes generator
+        run: bash scripts/release-notes.test.sh
+
+      # Test doubles in the shipping bundle. `tauri build` bundles EVERY Cargo bin
+      # target of the app package, and v0.16.0 demonstrably shipped two protocol
+      # test doubles into `/usr/bin` (`dpkg-deb -c` listed `fake_mcp_stdio` and
+      # `fake_worker` beside `fulcrum`). The gate is `required-features` on an
+      # EXPLICIT `[[bin]]` entry, and the entry is the part that is easy to lose:
+      # a file dropped into `src/bin/` is auto-discovered and bundled whatever it
+      # looks like it needs, because `get_binaries` only skips a scanned file if
+      # the name also appears in the manifest's `[[bin]]` list. That is a
+      # manifest-shaped mistake no Rust test can see, and asking the real question
+      # ("did it get into the artifact?") costs a full release compile, so the
+      # invariant is read off the manifest here instead. See the header of
+      # `src-tauri/Cargo.toml` for the derivation.
+      - name: Check no test double would be bundled
+        run: bash scripts/check-bundle-fixtures.sh
+
+      # The premise mode, same reason every other guard here has one: a guard whose
+      # `[[bin]]` parser matched nothing would report "all gated" forever, and the
+      # parser has already been wrong once while this was being written — a `[[bin]]`
+      # header also matches the next-table rule, so only the LAST block was ever
+      # returned and the guard called a correct manifest a shipping bug.
+      - name: Prove the bundle-fixture guard can fail
+        run: bash scripts/check-bundle-fixtures.sh --self-test
+
+      # The same check on the real checkout, so the guard runs even when the
+      # test script above is what changed.
+      - name: Check the three version fields agree
+        run: bash scripts/check-versions.sh
+
+      # The size ratchet on the real checkout: a production file crossing 1,000
+      # CODE lines is refused unless it is in `scripts/file-size-baseline.txt`, and
+      # any baselined file that grew by even one code line is refused. The silent
+      # failure it exists to catch is the one this plan's census actually hit — a
+      # size claim argued from `wc -l` (117 files over 200) against a code-line
+      # instrument (75), settled by hand because nothing could be re-run. It is a
+      # LOOK-AT tripwire and NOT a defect threshold: subject count is still what
+      # decides whether a split is DONE, and size is not a defect predictor here
+      # (fix density by band is non-monotonic — 600-1000 worst at 2.61/kLOC, 1000+
+      # at 1.79). That is why the mechanism is a ratchet over a committed baseline
+      # rather than a threshold in a config: an intentional rise has to be a diff a
+      # reviewer sees, not a number someone edits at 2am to make CI green.
+      #
+      # Placed BEFORE the toolchain step below, which is the only step in this job
+      # that needs a compiler: a guard that reads text files must not be queued
+      # behind a rustup download it does not depend on.
+      # Two classes, and the step's NAME used to say only one. `check-file-size.sh`
+      # walks BOTH — 452 production files against `scripts/file-size-baseline.txt`
+      # and 300 test files against `scripts/file-size-baseline-test.txt` (ADR 0112's
+      # test-class gate, which exists to close a RELOCATION dodge: a test region
+      # moved into `foo/tests/` is still governed, wherever it lives). Naming only
+      # the production half made a green step look narrower than it is, so a reader
+      # checking "is the test ratchet wired?" would conclude no.
+      - name: Check production and test file sizes against the baselines
+        run: bash scripts/check-file-size.sh
+
+      # Its premise proof, same as the census and command guards: a green run here
+      # cannot demonstrate that the guard can fail, because nothing in the tree is
+      # over its bar today. The case that matters most is the vacuity floor — a walk
+      # that finds fewer than 250 production files, or finds ZERO files over 500 code
+      # lines, is REFUSED. A pathspec typo (git's `**` silently misses every depth-1
+      # file, measured on this repo) reads as an empty walk, and an empty walk reads
+      # as green forever. This step is what makes that a red instead.
+      - name: Prove the file-size guard can fail
+        run: bash scripts/check-file-size.sh --self-test
+
+      # The rquickjs allocator guard, and the ONLY step in this job that needs a
+      # compiler. Same toolchain rule as the matrix job: no version named here,
+      # the repo-root `rust-toolchain.toml` is the pin, and the step runs from the
+      # repo root, where rustup reads that file. `cargo tree`
+      # resolves manifests and builds nothing, so this owes no apt webkit install
+      # and no dependency cache — there is no compilation to make redundant.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustc --version
+
+      # Its own premise proof, same as the census and command guards above: this
+      # guard's job is to go red on a graph shape that is NOT in the tree today,
+      # so a live run can never demonstrate that it can fail. The fixtures carry
+      # captured resolver output from an actually-poisoned graph.
+      - name: Prove the rquickjs allocator guard can fail
+        run: bash scripts/check-rquickjs-allocator.sh --self-test
+
+      # The guard on the real graph. WHY HERE AND NOT IN A TEST: the failure it
+      # catches is a COMPILE-time feature unification — a dependency turning on
+      # rquickjs's `rust-alloc`/`allocator` makes `set_memory_limit` a documented
+      # no-op, so the 256 MiB codemode cap stops enforcing while every test that
+      # measures the cap's BEHAVIOUR still sees a cap. Only the resolver knows
+      # what got unified, so only a build-graph check can answer it.
+      #
+      # ⚠ DO NOT "SIMPLIFY" THIS TO `cargo tree --edges features -p rquickjs`.
+      # That form is vacuous: `-p` prints the package SUBTREE, and the feature
+      # node points IN from whoever enabled it, so it is outside what gets
+      # printed. Measured on a poisoned graph, the `-p` dump and the clean dump
+      # are byte-identical apart from that one missing line, and the guard prints
+      # green. The script reads the FULL feature tree for that reason; the
+      # self-test above pins the claim so a rewiring to the `-p` form reddens.
+      - name: Check the rquickjs build graph has no custom allocator
+        run: bash scripts/check-rquickjs-allocator.sh
+
+      # ── Guards that came IN with the engine ────────────────────────────────
+      # The agent engine was once vendored in this repo as workspace members under
+      # `crates/`, and it brought two guards with it. They are wired here rather
+      # than left as scripts on disk because an unwired guard is a script nobody
+      # runs: it rots, and its green means nothing. `crates/` is gone now and the
+      # engine is six crates.io dependencies, so BOTH guards read `Cargo.lock`
+      # rather than a manifest tree — the lock is the one artifact that still names
+      # the engine after the vendoring, and it is what a yank or a pin drift lands
+      # in. Note the narrowing this implies for the steps around them: `cargo fmt
+      # --all` and `cargo clippy --all-targets` carry no `--workspace` and no `-p`,
+      # so they resolve `default-members`, which is now `src-tauri` alone — one
+      # crate, not eight. (`cargo test` does not carry `--all-targets`; the same
+      # resolution applies.)
+
+      # A lock cargo already has is TRUSTED, never re-resolved: `--locked`,
+      # `cargo metadata --locked`, `cargo package --list` and `cargo update
+      # --offline` all exit 0 over a lock pinning a YANKED version, because they
+      # only check that the lock still matches the MANIFESTS. A yanked pin can
+      # only arrive by hand-edit or a bad merge, after which every build path
+      # ships it. This guard reads cargo's own sparse index cache, so it runs
+      # offline — which is why the `cargo fetch` before it is load-bearing: a
+      # cache miss is a refusal (exit 2), never a pass.
+      - name: Fetch the registry index for the yank guard
+        run: cargo fetch
+
+      - name: Prove the lock-yank guard can fail
+        run: bash scripts/check-lock-yanked.sh --self-test
+
+      - name: Check Cargo.lock pins no yanked version
+        run: bash scripts/check-lock-yanked.sh
+
+      # WAS THE MACOS LEG EVER GIVEN A RUNNER? This repo has now measured the
+      # acquisition failure three independent ways — `docs/agents/repo-gotchas.md`
+      # records run `50018155097` (`runner_id=0`, `steps=0`, queued 09:13:35Z,
+      # cancelled 09:28:36Z, 15 minutes) — and prose is not a tool: the next person
+      # to hit a red macOS leg re-derives the same measurement by hand, or worse,
+      # investigates the code for an hour. This guard answers the question from the
+      # raw API and exits differently for "the pool" and "the code".
+      #
+      # WHY THE RAW API AND NOT `gh run view`: its `--json jobs` projection has NO
+      # runner field at all (`completedAt, conclusion, databaseId, name, startedAt,
+      # status, steps, url`), so `.runner_name` is always undefined there and an
+      # `// "NONE"` fallback reads as "never acquired" for a job that WAS running.
+      # Measured in the sibling repo, which is where the guard came from.
+      #
+      # WHY `started_at` IS NOT THE DISCRIMINATOR: GitHub stamps it when a job
+      # ENTERS the queue, not when a runner takes it — set in all five cancelled
+      # macOS jobs measured across the two repos. The pair that decides is empty
+      # `runner_name` AND empty `steps`. The guard's first version got this wrong and
+      # returned UNKNOWN for every real cancellation; the harness pins it.
+      - name: Test the CI runner-acquisition guard
+        run: bash scripts/ci-macos-status.test.sh
+
+      # ── THE STRAY-PROCESS CENSUS WAS HERE, AND WAS DELETED ────────────────────────────
+      # Three steps ran `scripts/check-no-stray-processes.sh` (4,085 lines plus its
+      # harness), looking for a worker or MCP fixture that outlived `cargo test`.
+      # Deleted because the thing it polices cannot happen here: the runner is
+      # EPHEMERAL (a leaked process dies with the VM), this repo has NO self-hosted
+      # runner (the script's own header names one as the precondition), and on
+      # Windows it was already advisory — reports, kills nothing — while the
+      # macOS/Windows self-test ran with `--allow-skips`, skipping every case that
+      # actually plants a process.
+      #
+      # WHAT A LEAKED WORKER ACTUALLY COSTS IS A HANG, now covered by
+      # `timeout-minutes` on the three `cargo test` steps above. If this ever comes
+      # back, the precondition is a self-hosted runner, not a slow CI leg.

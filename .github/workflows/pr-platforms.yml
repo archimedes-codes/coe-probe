@@ -1,0 +1,11 @@
+name: Advisory PR platforms
+on:
+  pull_request:
+concurrency:
+  group: advisory-pr-platforms-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  platforms:
+    uses: ./.github/workflows/ci.yml
+    with:
+      advisory: true
