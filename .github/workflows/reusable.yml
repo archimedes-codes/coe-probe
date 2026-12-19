@@ -1,0 +1,17 @@
+name: Reusable platform probe
+on:
+  workflow_call:
+    inputs:
+      advisory:
+        required: true
+        type: boolean
+jobs:
+  platforms:
+    name: platform (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: echo "advisory=${{ inputs.advisory }} event=${{ github.event_name }} os=${{ matrix.os }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.advisory && fromJSON('["windows-latest","macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
