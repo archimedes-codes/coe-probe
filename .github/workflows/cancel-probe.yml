@@ -1,0 +1,16 @@
+name: Cancel probe
+on:
+  workflow_dispatch:
+jobs:
+  timeout_leg:
+    name: timeout leg (allowed failure)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 1
+    steps:
+      - run: sleep 120
+  ordinary_leg:
+    name: ordinary leg
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ordinary
