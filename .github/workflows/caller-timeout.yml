@@ -1,0 +1,7 @@
+name: Caller timeout probe
+on:
+  workflow_dispatch:
+jobs:
+  call:
+    uses: ./.github/workflows/reusable-timeout.yml
+    continue-on-error: true
