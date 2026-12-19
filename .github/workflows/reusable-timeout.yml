@@ -1,0 +1,9 @@
+name: Reusable timeout probe
+on:
+  workflow_call:
+jobs:
+  timeout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: sleep 120

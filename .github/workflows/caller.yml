@@ -1,0 +1,11 @@
+name: Caller platform probe
+on:
+  pull_request:
+concurrency:
+  group: caller-platforms-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  platforms:
+    uses: ./.github/workflows/reusable.yml
+    with:
+      advisory: true
